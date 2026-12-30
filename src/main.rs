@@ -1,4 +1,5 @@
 mod desktop;
+mod selection;
 mod tray;
 use desktop::notify;
 mod engine;
@@ -15,7 +16,7 @@ use gtk::*;
 use std::{
     cell::{Cell, OnceCell},
     ffi::CStr,
-    path::Path,
+    path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
@@ -29,7 +30,7 @@ static STATE:Cell<&'static str>=const{Cell::new("off")};
 enum Event {
     Action(usize),
     CancelSend(u64),
-    Files(Vec<String>),
+    Files(Vec<PathBuf>),
     Reply(usize, i32),
     Engine(u64, u64, Notice),
 }
@@ -59,7 +60,7 @@ extern "C" fn dropped(_: P, _: P, _: i32, _: i32, d: P, _: u32, _: u32, _: P) {
         while !(*p).is_null() {
             let s = g_filename_from_uri(*p, NIL, NIL);
             if !s.is_null() {
-                files.push(string(s));
+                files.push(selection::native_path(CStr::from_ptr(s)));
                 g_free(s as P)
             }
             p = p.add(1)
@@ -79,7 +80,7 @@ extern "C" fn method(_: P, _: S, _: S, _: S, m: S, v: P, i: P, _: P) {
                 let mut files = vec![];
                 for k in 0..g_variant_n_children(a) {
                     let f = g_variant_get_child_value(a, k);
-                    files.push(string(g_variant_get_string(f, NIL)));
+                    files.push(PathBuf::from(string(g_variant_get_string(f, NIL))));
                     g_variant_unref(f)
                 }
                 g_variant_unref(a);
@@ -134,7 +135,7 @@ struct App {
     session: u64,
     op: u64,
     transfer: Option<u64>,
-    files: Vec<String>,
+    files: Vec<selection::Selected>,
     devices: Vec<Peer>,
     buttons: Vec<P>,
     folder: String,
@@ -428,7 +429,7 @@ impl App {
                     let mut n = head;
                     let mut fs = vec![];
                     while !n.is_null() {
-                        fs.push(string((*n).data as S));
+                        fs.push(selection::native_path(CStr::from_ptr((*n).data as S)));
                         g_free((*n).data);
                         n = (*n).next
                     }
@@ -506,11 +507,13 @@ impl App {
                     notify("请等待当前传输结束");
                     return Ok(());
                 }
-                if fs.is_empty() || fs.iter().any(|f| !Path::new(f).is_file()) {
-                    notify("请选择本地普通文件");
-                    return Ok(());
-                }
-                self.files = fs;
+                self.files = match selection::select(fs) {
+                    Ok(files) => files,
+                    Err(e) => {
+                        notify(&e.to_string());
+                        return Ok(());
+                    }
+                };
                 self.show();
                 match STATE.get() {
                     "off" => self.start()?,

@@ -7,7 +7,7 @@ use owly_airdrop::{
     driver::{
         mdns::Mdns,
         receiver::{Options, Receiver, ReceiverEvent},
-        sender::{Event as Update, Payload, Sender},
+        sender::{Event as Update, Sender, compressor, prepare_opened},
         tls::Identity,
     },
     proto::{
@@ -37,7 +37,7 @@ pub struct Peer {
 }
 pub enum Task {
     Browse,
-    Send(Peer, Vec<String>),
+    Send(Peer, Vec<crate::selection::Selected>),
     Cancel,
 }
 pub enum Notice {
@@ -269,15 +269,33 @@ async fn scan(radio: &RadioProxy<'_>, index: u32, sender: &Sender, sink: &Sink) 
     tokio::join!(mdns, peers);
 }
 
-async fn upload(sender: &Sender, peer: Peer, files: Vec<String>, sink: &Sink) -> io::Result<()> {
-    let payload = Payload::Files(
-        files
-            .iter()
-            .map(std::path::absolute)
-            .collect::<io::Result<_>>()?,
-    );
+#[derive(Default)]
+struct CancelGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+async fn upload(
+    sender: &Sender,
+    peer: Peer,
+    files: Vec<crate::selection::Selected>,
+    sink: &Sink,
+) -> io::Result<()> {
+    let codec = compressor(peer.flags);
+    let cancel = CancelGuard::default();
+    let flag = cancel.0.clone();
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = SLOT.acquire().await.map_err(io::Error::other)?;
+    let (offer, file, len) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        prepare_opened(&files, codec, &flag)
+    })
+    .await
+    .map_err(io::Error::other)??;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let transfer = sender.send(peer.addr, &payload, peer.flags, Some(tx));
+    let transfer = sender.send_prepared(peer.addr, offer, Some((file, len)), codec, Some(tx));
     tokio::pin!(transfer);
     loop {
         tokio::select! {
@@ -291,6 +309,21 @@ async fn upload(sender: &Sender, peer: Peer, files: Vec<String>, sink: &Sink) ->
 mod tests {
     use super::super::Event;
     use super::*;
+    #[test]
+    fn dropped_upload_stops_preparation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(64 << 20).unwrap();
+        let selected = crate::selection::select(vec![file.path().into()]).unwrap();
+        let guard = CancelGuard::default();
+        let flag = guard.0.clone();
+        drop(guard);
+        assert_eq!(
+            prepare_opened(&selected, compressor(0), &flag)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
     async fn exchange(accept: bool) -> Result<()> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let temp = tempfile::tempdir()?;
@@ -299,6 +332,10 @@ mod tests {
         let file = temp.path().join("测试 file.txt");
         let data = b"linux-airdrop\0test";
         std::fs::write(&file, data)?;
+        let selected = crate::selection::select(vec![file.clone()])?;
+        std::fs::rename(&file, temp.path().join("original"))?;
+        std::fs::create_dir(&file)?;
+        std::fs::write(file.join("unselected"), "other")?;
         let (server, mut requests) = Receiver::bind(
             "[::1]:0".parse()?,
             &Identity::generate()?,
@@ -334,6 +371,7 @@ mod tests {
                     }
                     ReceiverEvent::Received { paths, .. } => {
                         assert!(accept);
+                        assert_eq!(paths.len(), 1);
                         assert_eq!(std::fs::read(&paths[0]).unwrap(), data);
                         return;
                     }
@@ -343,15 +381,7 @@ mod tests {
             }
             panic!("unexpected close")
         };
-        let (result, ()) = tokio::join!(
-            upload(
-                &sender,
-                peer,
-                vec![file.to_string_lossy().into_owned()],
-                &sink
-            ),
-            answer
-        );
+        let (result, ()) = tokio::join!(upload(&sender, peer, selected, &sink), answer);
         result?;
         let event = events.try_iter().last().ok_or("no result")?;
         if accept {

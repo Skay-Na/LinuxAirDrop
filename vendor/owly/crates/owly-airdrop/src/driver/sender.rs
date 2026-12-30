@@ -126,6 +126,19 @@ impl Sender {
                 (offer, Some((file, len)))
             }
         };
+        self.send_prepared(addr, offer, archive, compressor, events)
+            .await
+    }
+
+    /// Upload a prepared archive without reopening selection paths.
+    pub async fn send_prepared(
+        &self,
+        addr: SocketAddrV6,
+        offer: Offer,
+        archive: Option<(File, u64)>,
+        compressor: Compressor,
+        events: Option<mpsc::UnboundedSender<Event>>,
+    ) -> io::Result<Outcome> {
         let transfer_id = uuid_v4()?;
         let body = archive.as_ref().map(|(_, len)| (compressor, *len));
         let mut transfer = Transfer::new(&self.config, &transfer_id, &offer, body);
@@ -243,7 +256,7 @@ async fn write<S: AsyncWriteExt + Unpin>(stream: &mut S, bytes: &[u8]) -> io::Re
 /// SupportsPipelining nor SupportsMixedTypes aren't a valid receiver's
 /// (MDNS-5), such as the `0` of an instance whose TXT hasn't arrived, so
 /// they say nothing and get DVZip too (UP-1b).
-fn compressor(receiver_flags: u32) -> Compressor {
+pub fn compressor(receiver_flags: u32) -> Compressor {
     let known = receiver_flags & (SUPPORTS_PIPELINING | SUPPORTS_MIXED_TYPES) != 0;
     if known && receiver_flags & SUPPORTS_DVZIP == 0 {
         Compressor::Gzip
@@ -319,6 +332,60 @@ pub fn prepare(paths: &[PathBuf], compressor: Compressor) -> io::Result<(Offer, 
             size: Some(size),
             bom_path: format!("./{name}"),
             is_directory: meta.is_dir(),
+        });
+    }
+    writer.finish()?;
+    let len = spool.stream_position()?;
+    spool.rewind()?;
+    Ok((Offer::Files(files), spool, len))
+}
+
+/// Archive only already-open regular files. Never follow paths or recurse.
+pub fn prepare_opened(
+    items: &[(String, std::sync::Arc<File>)],
+    compressor: Compressor,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> io::Result<(Offer, File, u64)> {
+    struct Checked<'a>(&'a File, &'a std::sync::atomic::AtomicBool);
+    impl Read for Checked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.0.read(buf)
+        }
+    }
+    let first = items
+        .first()
+        .ok_or_else(|| invalid("nothing to send".into()))?;
+    let mut spool = tempfile::tempfile()?;
+    let mut writer = ArchiveWriter {
+        encoder: Encoder::new(compressor, Compression::fast()),
+        out: io::BufWriter::new(&mut spool),
+        ino: 1,
+    };
+    writer.entry(&dir_entry(".", mtime(&first.1.metadata()?)), None)?;
+    let mut files = Vec::new();
+    for (name, file) in items {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        RelPath::file_name(name).map_err(|e| invalid(e.to_string()))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > cpio::ODC_MAX_SIZE {
+            return Err(invalid(format!("invalid file or size: {name}")));
+        }
+        let bom_path = format!("./{name}");
+        writer.entry(
+            &file_entry(&bom_path, meta.len(), 0, mtime(&meta)),
+            Some(&mut Checked(file, cancelled)),
+        )?;
+        files.push(AskFile {
+            name: name.clone(),
+            file_type: sender::uti(name, false).into(),
+            size: Some(meta.len()),
+            bom_path,
+            is_directory: false,
         });
     }
     writer.finish()?;
