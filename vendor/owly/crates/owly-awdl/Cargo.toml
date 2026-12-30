@@ -21,9 +21,6 @@ tracing = { version = "0.1", optional = true }
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
-[[test]]
-name = "driver"
-required-features = ["driver"]
 
 [lints]
 workspace = true

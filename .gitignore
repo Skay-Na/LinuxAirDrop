@@ -6,3 +6,6 @@
 *.key
 *.p12
 .env
+/.cargo/config.toml
+/ubuntu-airdrop.desktop
+/ubuntu-airdrop.service

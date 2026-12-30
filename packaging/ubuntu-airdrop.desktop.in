@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ubuntu AirDrop
+Comment=接收 Apple AirDrop 文件
+Exec="@EXEC@" --activate
+Icon=network-wireless-hotspot-symbolic
+Terminal=false
+Categories=Network;

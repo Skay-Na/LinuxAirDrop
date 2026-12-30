@@ -288,12 +288,22 @@ impl App {
             });
             gtk_button_set_label(self.toggle, text.as_ptr());
             gtk_menu_item_set_label(self.item, text.as_ptr());
-            let icon = format!(
-                "{}/icons/airdrop-{}.svg",
-                env!("CARGO_MANIFEST_DIR"),
-                if on { "on" } else { "off" }
+            let name = if on {
+                "airdrop-on.svg"
+            } else {
+                "airdrop-off.svg"
+            };
+            let icon = std::env::current_exe().ok().and_then(|exe| {
+                exe.ancestors()
+                    .skip(2)
+                    .take(2)
+                    .map(|dir| dir.join("icons").join(name))
+                    .find(|p| p.is_file())
+            });
+            self.tray.update(
+                icon.and_then(|path| path.into_os_string().into_string().ok())
+                    .unwrap_or_else(|| "network-wireless-symbolic".into()),
             );
-            self.tray.update(icon);
             let v = g_variant_new_parsed(
                 c"('org.kay.UbuntuAirDrop', {'State': <%s>}, @as [])".as_ptr(),
                 cs(s).as_ptr(),

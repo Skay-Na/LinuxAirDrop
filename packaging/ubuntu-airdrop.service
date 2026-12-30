@@ -1,0 +1,15 @@
+[Unit]
+Description=Ubuntu AirDrop panel receiver
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart="%h/.local/lib/linux-airdrop/bin/linux-airdrop"
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target
