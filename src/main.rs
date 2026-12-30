@@ -1,4 +1,5 @@
 mod desktop;
+mod discovery;
 mod selection;
 mod tray;
 use desktop::notify;
@@ -350,14 +351,16 @@ impl App {
         self.state("off", "AirDrop 已关闭")
     }
     fn start(&mut self) -> Result<(), String> {
-        if let Some(w) = self.closing.take() {
-            let _ = w.join();
-        }
         std::fs::create_dir_all(&self.folder).map_err(|e| e.to_string())?;
         self.session += 1;
         self.radio = Some(
-            Session::start(self.session, self.folder.clone().into(), self.host.clone())
-                .map_err(|e| e.to_string())?,
+            Session::start(
+                self.session,
+                self.folder.clone().into(),
+                self.host.clone(),
+                self.closing.take(),
+            )
+            .map_err(|e| e.to_string())?,
         );
         self.state("starting", "正在启动 AirDrop…");
         Ok(())
@@ -493,7 +496,7 @@ impl App {
                 if let Some(peer) = self.devices.get(i.saturating_sub(10)).cloned() {
                     self.clear_targets();
                     self.op += 1;
-                    let msg = format!("等待 {} 接收…", peer.name);
+                    let msg = format!("等待 {} 接收…", discovery::label(&peer.name, peer.addr));
                     self.radio
                         .as_ref()
                         .ok_or("无线服务未启动")?
@@ -542,12 +545,10 @@ impl App {
                         });
                     }
                     Notice::Found(peer) => {
-                        if peer.name != self.host
-                            && !self.devices.iter().any(|p| p.addr == peer.addr)
-                        {
+                        if !self.devices.iter().any(|p| p.addr == peer.addr) {
                             self.buttons.push(button(
                                 self.targets,
-                                &peer.name,
+                                &discovery::label(&peer.name, peer.addr),
                                 10 + self.devices.len(),
                             ));
                             self.devices.push(peer);
@@ -558,10 +559,10 @@ impl App {
                             unsafe { gtk_widget_show_all(self.targets) }
                         }
                     }
-                    Notice::Scanned => {
+                    Notice::Scanned(health) => {
                         if self.devices.is_empty() {
                             self.files.clear();
-                            self.state("on", "没有发现附近设备，请重试")
+                            self.state("on", health.empty_message())
                         }
                     }
                     Notice::Progress(Update::Accepted) => {

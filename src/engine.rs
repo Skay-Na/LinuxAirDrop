@@ -2,6 +2,7 @@
 //! Discovery follows Owly v0.5.0 (T4T5, MIT, see owly/LICENSE).
 #[path = "../vendor/owly/bluez.rs"]
 mod bluez;
+use crate::discovery::{Health, remote};
 use futures_util::StreamExt;
 use owly_airdrop::{
     driver::{
@@ -44,7 +45,7 @@ pub enum Notice {
     Ready,
     Incoming(Box<ReceiverEvent>, Instant),
     Found(Peer),
-    Scanned,
+    Scanned(Health),
     Progress(Update),
     Sent(Outcome),
     Error(String),
@@ -67,7 +68,12 @@ pub struct Session {
     worker: thread::JoinHandle<()>,
 }
 impl Session {
-    pub fn start(session: u64, dir: PathBuf, name: String) -> io::Result<Self> {
+    pub fn start(
+        session: u64,
+        dir: PathBuf,
+        name: String,
+        previous: Option<thread::JoinHandle<()>>,
+    ) -> io::Result<Self> {
         let sink = Sink {
             tx: super::TX.with(|t| t.get().unwrap().clone()),
             session,
@@ -78,6 +84,12 @@ impl Session {
         let worker = thread::Builder::new()
             .name("airdrop".into())
             .spawn(move || {
+                if let Some(handle) = previous {
+                    let _ = handle.join();
+                }
+                if stopped.try_recv().is_ok() {
+                    return;
+                }
                 let run = || -> Result<()> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -188,25 +200,40 @@ async fn serve(
         state=states.next()=>{let state=state.ok_or("无线服务连接中断")?;let args=state.args()?;if args.lease==id && args.state=="idle"{return Err(format!("无线连接已关闭 {}",args.reason).into())}},
         event=incoming.recv()=>match event.ok_or("接收服务已退出")?{ReceiverEvent::Discovered{..}=>(),e=>sink.emit(Notice::Incoming(Box::new(e),Instant::now()))},
         cmd=rx.recv()=>{let Some((op,task))=cmd else{return Ok(())};
-        outgoing=Box::pin(operate(task,radio,link.index,&name,Sink{op,..sink.clone()}));},
+        outgoing=Box::pin(operate(task,radio,addr,&name,Sink{op,..sink.clone()}));},
         ()=&mut outgoing=>outgoing=Box::pin(std::future::pending()),
         }
     }
 }
-async fn operate(task: Task, radio: &RadioProxy<'_>, index: u32, name: &str, sink: Sink) {
+async fn operate(task: Task, radio: &RadioProxy<'_>, local: SocketAddrV6, name: &str, sink: Sink) {
     if matches!(task, Task::Cancel) {
         return;
     }
     let run = async {
-        let _advert = match bluez::BluezAdvertiser::new().await {
-            Ok(a) => a.advertise(Advert::anonymous(random()?)).await.ok(),
-            Err(_) => None,
-        };
+        let advert = timeout(Duration::from_secs(3), async {
+            bluez::BluezAdvertiser::new()
+                .await?
+                .advertise(Advert::anonymous(random()?))
+                .await
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|v| v)
+        .map_err(|e| eprintln!("蓝牙广播失败: {e}"))
+        .ok();
         let sender = Sender::new(sender::Config::new(name, mdns::service_id(random()?)))?;
         match task {
             Task::Browse => {
-                let _ = timeout(Duration::from_secs(18), scan(radio, index, &sender, &sink)).await;
-                sink.emit(Notice::Scanned)
+                let mut health = Health {
+                    bluetooth: advert.is_some(),
+                    ..Health::default()
+                };
+                let _ = timeout(
+                    Duration::from_secs(18),
+                    scan(radio, local, &sender, &sink, &mut health),
+                )
+                .await;
+                sink.emit(Notice::Scanned(health))
             }
             Task::Send(peer, files) => {
                 upload(&sender, peer, files, &sink).await?;
@@ -219,15 +246,29 @@ async fn operate(task: Task, radio: &RadioProxy<'_>, index: u32, name: &str, sin
         sink.emit(Notice::Error(e.to_string()))
     }
 }
-async fn scan(radio: &RadioProxy<'_>, index: u32, sender: &Sender, sink: &Sink) {
+async fn scan(
+    radio: &RadioProxy<'_>,
+    local: SocketAddrV6,
+    sender: &Sender,
+    sink: &Sink,
+    health: &mut Health,
+) {
+    let index = local.scope_id();
     let mdns = async {
-        let Ok(mut b) = Mdns::new(index).browse().await else {
-            return;
+        let mut b = match Mdns::new(index).browse().await {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("mDNS 搜索失败: {e}");
+                return;
+            }
         };
+        health.mdns = true;
         while let Some(event) = b.events.recv().await {
             if let BrowseEvent::Found(r) = event {
                 let addr = SocketAddrV6::new(r.addr, r.port, 0, index);
-                if let Ok(Some(info)) = sender.discover(addr).await {
+                if remote(local, addr)
+                    && let Ok(Some(info)) = sender.discover(addr).await
+                {
                     sink.emit(Notice::Found(Peer {
                         name: info.computer_name,
                         addr,
@@ -236,11 +277,25 @@ async fn scan(radio: &RadioProxy<'_>, index: u32, sender: &Sender, sink: &Sink) 
                 }
             }
         }
+        health.mdns = false;
+        eprintln!("mDNS 搜索意外终止");
     };
     let peers = async {
         let mut seen = HashSet::new();
         loop {
-            for p in radio.peers().await.unwrap_or_default() {
+            let entries = match radio.peers().await {
+                Ok(list) => {
+                    health.peers = true;
+                    list
+                }
+                Err(e) => {
+                    health.peers = false;
+                    eprintln!("无线设备查询失败: {e}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            };
+            for p in entries {
                 let Some(mac) = p
                     .get("mac")
                     .and_then(|v| v.downcast_ref::<String>().ok())
@@ -252,8 +307,9 @@ async fn scan(radio: &RadioProxy<'_>, index: u32, sender: &Sender, sink: &Sink) 
                     continue;
                 }
                 let addr = SocketAddrV6::new(mac.link_local(), 8770, 0, index);
-                if let Ok(Ok(Some(info))) =
-                    timeout(Duration::from_secs(3), sender.discover(addr)).await
+                if remote(local, addr)
+                    && let Ok(Ok(Some(info))) =
+                        timeout(Duration::from_secs(3), sender.discover(addr)).await
                 {
                     seen.insert(mac);
                     sink.emit(Notice::Found(Peer {
@@ -316,13 +372,36 @@ mod tests {
         let selected = crate::selection::select(vec![file.path().into()]).unwrap();
         let guard = CancelGuard::default();
         let flag = guard.0.clone();
-        drop(guard);
-        assert_eq!(
-            prepare_opened(&selected, compressor(0), &flag)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Interrupted
-        );
+        use std::io::Seek;
+        let mut reader = &*selected[0].1;
+        let worker = thread::scope(|scope| {
+            let job = scope.spawn(|| prepare_opened(&selected, compressor(0), &flag));
+            let limit = Instant::now() + Duration::from_secs(5);
+            while reader.stream_position().unwrap() == 0
+                && !job.is_finished()
+                && Instant::now() < limit
+            {
+                thread::yield_now();
+            }
+            drop(guard);
+            job.join().unwrap()
+        });
+        assert_eq!(worker.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!((1..64 << 20).contains(&reader.stream_position().unwrap()));
+    }
+    #[test]
+    fn restart_returns_while_old_session_is_still_closing() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let old = thread::spawn(move || rx.recv_timeout(Duration::from_secs(5)));
+        let previous = thread::spawn(move || {
+            old.join().unwrap().unwrap();
+        });
+        let (events, _) = std::sync::mpsc::channel();
+        super::super::TX.with(|t| t.set(events).unwrap());
+        let session = Session::start(1, PathBuf::new(), "test".into(), Some(previous)).unwrap();
+        let worker = session.close();
+        tx.send(()).unwrap();
+        worker.join().unwrap();
     }
     async fn exchange(accept: bool) -> Result<()> {
         let _ = rustls::crypto::ring::default_provider().install_default();
